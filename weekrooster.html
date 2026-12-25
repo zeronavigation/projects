@@ -37,7 +37,9 @@
 </head>
 <body>
   <h1>Weekrooster → iCalendar</h1>
-  <!-- v2.1: RFC 5545 line folding, delayed blob revoke (Firefox), weekend slots scan the whole
+  <!-- v2.2: week sheet auto-detected across all workbook sheets (lookup sheets like
+       "Keuzetabel" no longer break the load); log reports the sheet used.
+       v2.1: RFC 5545 line folding, delayed blob revoke (Firefox), weekend slots scan the whole
        person block, native "Delen…" share button (Web Share API) next to the download button. -->
   <label for="fileInput">Upload Excel-bestand:</label>
   <input type="file" id="fileInput" accept=".xlsx" />
@@ -65,7 +67,7 @@
       {col:22,day:4, slot:'ochtend'}, {col:24,day:4, slot:'middag'},
       {col:26,day:5, slot:'weekend'}, {col:28,day:6, slot:'weekend'}
     ];
-    let sheetData, weekDates, allNames = [], selectedPerson = null;
+    let sheetData, weekDates, allNames = [], selectedPerson = null, activeSheetName='';
     const fileInput   = document.getElementById('fileInput');
     const personInput = document.getElementById('personInput');
     const dropdown    = document.getElementById('dropdown');
@@ -88,13 +90,24 @@
       try{
         const data = await file.arrayBuffer();
         const wb   = XLSX.read(data, {cellDates:true});
-        const ws   = wb.Sheets[wb.SheetNames[0]];
-        sheetData  = XLSX.utils.sheet_to_json(ws, {header:1, raw:true});
-        if(!loadWeekDates()){
-          showLog('Geen geldige week gevonden: heb 7 opeenvolgende dagen nodig in de kop (rij 6). Bestand niet geladen.',true);
-          sheetData=null; return;
+        // v2.2: the week sheet is not necessarily the first sheet (workbooks can
+        // contain lookup/control sheets like "Keuzetabel"). Scan ALL sheets and
+        // pick the first one that yields a valid run of 7 consecutive dates.
+        let found=false;
+        for(const name of wb.SheetNames){
+          const ws=wb.Sheets[name];
+          const cand=XLSX.utils.sheet_to_json(ws,{header:1,raw:true});
+          const prevSheetData=sheetData; sheetData=cand;
+          const ok=loadWeekDates();
+          if(ok){ activeSheetName=name; found=true; break; }
+          sheetData=prevSheetData; // restore and try the next sheet
         }
-        loadPersons(); showLog(`Week geladen: ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);
+        if(!found){
+          sheetData=null;
+          showLog('Geen geldige week gevonden in dit bestand: geen sheet met 7 opeenvolgende dagen in de kop gevonden. Bestand niet geladen.',true);
+          return;
+        }
+        loadPersons(); showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);
       }catch(err){
         showLog('Fout bij lezen van het bestand: '+err.message,true);
       }
@@ -127,6 +140,8 @@
     }
     function loadPersons(){
       allNames=[];
+      // v2.2: scan col 0 for names (block starts); numbers like pager IDs are
+      // skipped via typeof check, as before
       for(let r=8;r<sheetData.length;r++){
         const v=sheetData[r][0]; if(typeof v==='string'){
           const nm=v.trim();
