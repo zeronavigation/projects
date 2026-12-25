@@ -30,26 +30,25 @@
     table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
     th, td { border: 1px solid #ccc; padding: 0.3rem; text-align: left; }
     #preview { max-height: 300px; overflow-y: auto; }
-    #log { font-size: 0.9rem; color: #555; }
+    #log { font-size: 0.9rem; color: #555; white-space: pre-wrap; }
+    .err { color: #b00; }
   </style>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
 <body>
   <h1>Weekrooster → iCalendar</h1>
-
+  <!-- v2.1: RFC 5545 line folding, delayed blob revoke (Firefox), weekend slots scan the whole
+       person block, native "Delen…" share button (Web Share API) next to the download button. -->
   <label for="fileInput">Upload Excel-bestand:</label>
   <input type="file" id="fileInput" accept=".xlsx" />
-
   <label for="personInput">Zoek persoon:</label>
   <div id="comboWrapper">
     <input type="text" id="personInput" placeholder="Typ een naam…" disabled autocomplete="off" />
     <div id="dropdown"></div>
   </div>
-
   <button id="generateBtn" disabled>Bekijk agenda</button>
   <pre id="log"></pre>
   <div id="preview"></div>
-
   <script>
     const EXCLUDE_NAMES = [
       'assistent gipspoli','assistent pok','assistent poli/ok','pieper seh',
@@ -66,7 +65,6 @@
       {col:22,day:4, slot:'ochtend'}, {col:24,day:4, slot:'middag'},
       {col:26,day:5, slot:'weekend'}, {col:28,day:6, slot:'weekend'}
     ];
-
     let sheetData, weekDates, allNames = [], selectedPerson = null;
     const fileInput   = document.getElementById('fileInput');
     const personInput = document.getElementById('personInput');
@@ -74,26 +72,37 @@
     const generateBtn = document.getElementById('generateBtn');
     const log         = document.getElementById('log');
     const preview     = document.getElementById('preview');
-
     const pad          = n => String(n).padStart(2,'0');
     const fmtLocalDate = dt => `${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())}`;
     const fmtLocalICS  = dt =>
       `${dt.getFullYear()}${pad(dt.getMonth()+1)}${pad(dt.getDate())}` +
       `T${pad(dt.getHours())}${pad(dt.getMinutes())}00`;
-
+    function showLog(msg,isErr){
+      log.textContent=msg; log.className=isErr?'err':'';
+    }
     if('serviceWorker' in navigator)
       navigator.serviceWorker.register('sw.js').catch(e=>console.warn('SW failed:',e));
-
     fileInput.addEventListener('change', async e => {
       const file = e.target.files[0]; if(!file) return;
-      log.textContent = 'Laden…';
-      const data = await file.arrayBuffer();
-      const wb   = XLSX.read(data, {cellDates:true});
-      const ws   = wb.Sheets[wb.SheetNames[0]];
-      sheetData  = XLSX.utils.sheet_to_json(ws, {header:1, raw:true});
-      loadWeekDates(); loadPersons(); log.textContent = '';
+      showLog('Laden…');
+      try{
+        const data = await file.arrayBuffer();
+        const wb   = XLSX.read(data, {cellDates:true});
+        const ws   = wb.Sheets[wb.SheetNames[0]];
+        sheetData  = XLSX.utils.sheet_to_json(ws, {header:1, raw:true});
+        if(!loadWeekDates()){
+          showLog('Geen geldige week gevonden: heb 7 opeenvolgende dagen nodig in de kop (rij 6). Bestand niet geladen.',true);
+          sheetData=null; return;
+        }
+        loadPersons(); showLog(`Week geladen: ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);
+      }catch(err){
+        showLog('Fout bij lezen van het bestand: '+err.message,true);
+      }
     });
-
+    /* v2.0: dates come from the sheet verbatim — the full Excel datetime carries
+       the correct year, so a week across 31 dec → 1 jan simply spans two years.
+       Collect distinct calendar days, sort, then take the first run of 7
+       consecutive days (stray date cells elsewhere can't corrupt the set). */
     function loadWeekDates(){
       const dates=[];
       for(let r=0;r<40&&r<sheetData.length;r++){
@@ -103,9 +112,19 @@
             if(!dates.some(x=>x.getTime()===d.getTime())) dates.push(d);
           }}}
       dates.sort((a,b)=>a-b);
-      weekDates=dates.slice(0,7).map(d=>new Date(2026,d.getMonth(),d.getDate()));
+      const DAY=86400000;
+      for(let i=0;i+7<=dates.length;i++){
+        let ok=true;
+        for(let j=1;j<7;j++){
+          if(dates[i+j].getTime()-dates[i+j-1].getTime()!==DAY){ok=false;break}
+        }
+        if(ok){
+          weekDates=dates.slice(i,i+7).map(d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()));
+          return true;
+        }
+      }
+      return false;
     }
-
     function loadPersons(){
       allNames=[];
       for(let r=8;r<sheetData.length;r++){
@@ -118,7 +137,6 @@
       selectedPerson=null; generateBtn.disabled=true;
       dropdown.style.display='none';
     }
-
     // Returns the last row (exclusive) belonging to this person.
     // Stops when it finds another non-empty value in col 0.
     function getPersonRowEnd(startRow){
@@ -128,7 +146,6 @@
       }
       return sheetData.length;
     }
-
     // Collect all non-empty cell texts in a column within a row range.
     function collectCells(colIndex, rowStart, rowEnd){
       const texts=[];
@@ -141,7 +158,6 @@
       }
       return texts;
     }
-
     // Detect the dominant shift type from a list of cell texts.
     // Priority: nacht > avonddienstDL (/DL) > avonddienstAvond (avond) > normal slot
     function detectShiftType(texts, defaultSlot){
@@ -154,7 +170,6 @@
       }
       return pd;
     }
-
     // Build summary string from texts, removing shift-type tokens.
     function buildSummary(texts, pd){
       const filtered = texts.filter(t => {
@@ -169,14 +184,12 @@
         }
         return t;
       }).filter(t=>t.length>0);
-
       if(pd==='nacht') return 'Nacht';
       if(pd.startsWith('avonddienst')){
         return filtered.length ? 'Avonddienst / '+filtered.join(' / ') : 'Avonddienst';
       }
       return filtered.join(' / ');
     }
-
     // Combobox
     personInput.addEventListener('input', ()=>{
       const query=personInput.value.trim().toLowerCase();
@@ -191,7 +204,12 @@
         matches.forEach(nm=>{
           const item=document.createElement('div');
           const idx=nm.toLowerCase().indexOf(query);
-          item.innerHTML=nm.slice(0,idx)+`<strong>${nm.slice(idx,idx+query.length)}</strong>`+nm.slice(idx+query.length);
+          item.textContent=''; // build highlighted name safely (no innerHTML with raw names)
+          item.append(
+            document.createTextNode(nm.slice(0,idx)),
+            Object.assign(document.createElement('strong'),{textContent:nm.slice(idx,idx+query.length)}),
+            document.createTextNode(nm.slice(idx+query.length))
+          );
           item.addEventListener('mousedown',e=>{
             e.preventDefault(); personInput.value=nm; selectedPerson=nm;
             generateBtn.disabled=false; dropdown.style.display='none';
@@ -203,25 +221,27 @@
     });
     personInput.addEventListener('blur',()=>{ setTimeout(()=>{ dropdown.style.display='none'; },150); });
     personInput.addEventListener('focus',()=>{ if(personInput.value.trim()) personInput.dispatchEvent(new Event('input')); });
-
     generateBtn.addEventListener('click',()=>{
       preview.innerHTML='';
       if(!selectedPerson){ preview.textContent='Kies eerst een persoon.'; return; }
+      if(!weekDates||weekDates.length<7){ preview.textContent='Week niet geladen.'; return; }
       const person=selectedPerson;
       const row=sheetData.findIndex(r=>r[0]&&typeof r[0]==='string'&&r[0].trim().toLowerCase()===person.toLowerCase());
       if(row===-1){ preview.textContent='Persoon niet gevonden.'; return; }
-
       const rowEnd  = getPersonRowEnd(row);
       const dayNames= ['maandag','dinsdag','woensdag','donderdag','vrijdag','zaterdag','zondag'];
       const events  = [];
-
       COLUMN_SLOTS.forEach(({col,day,slot})=>{
         let pd, summary, texts;
-
         if(slot==='weekend'){
-          // single-cell for weekend
-          const val=sheetData[row][col]; if(!val) return;
-          const text=val.toString().trim(); const low=text.toLowerCase();
+          // v2.1: scan the whole person block for the weekend entry, not just the first row
+          let text='';
+          for(let r=row;r<rowEnd;r++){
+            const v=sheetData[r][col];
+            if(v){ const t=v.toString().trim(); if(t){ text=t; break } }
+          }
+          if(!text) return;
+          const low=text.toLowerCase();
           if(low==='dag') pd='dag'; else if(low==='nacht') pd='nacht'; else return;
           summary=pd.charAt(0).toUpperCase()+pd.slice(1);
         } else {
@@ -232,7 +252,6 @@
           summary=buildSummary(texts, pd);
           if(!summary) return;
         }
-
         // assign times
         let sh,sm,eh,em;
         if     (pd==='ochtend')          { sh=8;  sm=0;  eh=12; em=30; }
@@ -245,62 +264,87 @@
           else if(day===5) { sh=21; sm=0;  eh=9; em=0; }
           else              { sh=21; sm=0;  eh=8; em=0; }
         } else return;
-
         const d       = weekDates[day];
         const dtStart = new Date(d.getFullYear(),d.getMonth(),d.getDate(),sh,sm);
         let   dtEnd   = new Date(d.getFullYear(),d.getMonth(),d.getDate(),eh,em);
         if((pd==='nacht'&&eh<sh)||(pd.startsWith('avonddienst')&&eh<sh))
-          dtEnd.setDate(dtEnd.getDate()+1);
-
+          dtEnd.setDate(dtEnd.getDate()+1);   // over-midnight: 31 dec 21:30 → 1 jan 08:00 rolls the year correctly
         let label=pd;
         if(['dag','nacht'].includes(pd))       label=pd.charAt(0).toUpperCase()+pd.slice(1);
         else if(pd.startsWith('avonddienst'))  label='Avonddienst';
-
         const rawText=(slot==='weekend'?summary:(texts||[]).join(' / '));
         events.push({
           dtStart, dtEnd, summary,
           description:`${person} - ${rawText} (${label} ${dayNames[day]})`
         });
       });
-
       if(!events.length){ preview.textContent='Geen activiteiten.'; return; }
-
       const tbl=document.createElement('table');
       let html='<tr><th>Datum</th><th>Van</th><th>Tot</th><th>Activiteit</th></tr>';
       events.forEach(ev=>{
         const d   =fmtLocalDate(ev.dtStart);
         const from=`${pad(ev.dtStart.getHours())}:${pad(ev.dtStart.getMinutes())}`;
         const to  =`${pad(ev.dtEnd.getHours())}:${pad(ev.dtEnd.getMinutes())}`;
-        html+=`<tr><td>${d}</td><td>${from}</td><td>${to}</td><td>${ev.summary}</td></tr>`;
+        html+=`<tr><td>${esc(d)}</td><td>${from}</td><td>${to}</td><td>${esc(ev.summary)}</td></tr>`;
       });
       tbl.innerHTML=html; preview.append(tbl);
-
       const dlBtn=document.createElement('button');
       dlBtn.textContent='Download .ics';
       dlBtn.onclick=()=>downloadICS(person,events);
       preview.append(dlBtn);
+      // v2.1: Web Share API — share the .ics via the native share sheet (mobile),
+      // so the user's own mail/messaging app sends it. Zero backend. Hidden where unsupported.
+      if(navigator.canShare && navigator.canShare({files:[new File([''],'x.ics',{type:'text/calendar'})]})){
+        const shBtn=document.createElement('button');
+        shBtn.textContent='Delen…';
+        shBtn.style.marginTop='0.5rem';
+        shBtn.onclick=async()=>{
+          const icsText=buildICSText(person,events);
+          const file=new File([icsText],`rooster_${person.replace(/\s+/g,'_')}_${fmtLocalDate(weekDates[0])}.ics`,{type:'text/calendar'});
+          try{
+            await navigator.share({files:[file],title:'Weekrooster',text:`Rooster ${fmtLocalDate(weekDates[0])} — ${person}`});
+          }catch(err){
+            if(err.name!=='AbortError') showLog('Delen mislukt: '+err.message,true);
+          }
+        };
+        preview.append(shBtn);
+      }
     });
-
+    function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
     function downloadICS(person,events){
-      const lines=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Weekrooster//NL'];
-      const stamp=fmtLocalICS(new Date());
-      events.forEach(ev=>{
-        const uid=crypto.randomUUID();
+      const blob=new Blob([buildICSText(person,events)],{type:'text/calendar'});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement('a'); a.href=url;
+      a.download=`rooster_${person.replace(/\s+/g,'_')}_${fmtLocalDate(weekDates[0])}.ics`;
+      document.body.appendChild(a); a.click();
+      setTimeout(()=>{ URL.revokeObjectURL(url); a.remove() },2000); // v2.1: delayed revoke (Firefox fix)
+    }
+    // v2.1: single ICS builder shared by download and share — identical output for both
+    function buildICSText(person,events){
+      const lines=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Weekrooster v2.1//NL','CALSCALE:GREGORIAN'];
+      const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}Z$/,'Z');
+      events.forEach((ev,i)=>{
+        const uid=`${fmtLocalICS(ev.dtStart)}-${person.replace(/\s+/g,'_')}-${i}@weekrooster`;
         lines.push('BEGIN:VEVENT',
                    `UID:${uid}`,`DTSTAMP:${stamp}`,
                    `DTSTART;TZID=Europe/Amsterdam:${fmtLocalICS(ev.dtStart)}`,
                    `DTEND;TZID=Europe/Amsterdam:${fmtLocalICS(ev.dtEnd)}`,
-                   `SUMMARY:${ev.summary}`,
-                   `DESCRIPTION:${ev.description}`,
+                   `SUMMARY:${escICS(ev.summary)}`,
+                   `DESCRIPTION:${escICS(ev.description)}`,
                    'END:VEVENT');
       });
       lines.push('END:VCALENDAR');
-      const blob=new Blob([lines.join('\r\n')],{type:'text/calendar'});
-      const url=URL.createObjectURL(blob);
-      const a=document.createElement('a'); a.href=url;
-      a.download=`rooster_${person.replace(/\s+/g,'_')}_${fmtLocalDate(weekDates[0])}.ics`;
-      document.body.appendChild(a); a.click(); URL.revokeObjectURL(url); a.remove();
+      // fold each content line (75-octet limit), join with CRLF
+      return lines.flatMap(foldICS).join('\r\n')+'\r\n';
     }
+    // v2.1: RFC 5545 line folding — no content line longer than 75 octets
+    function foldICS(line){
+      const out=[]; let s=line;
+      while(s.length>75){ out.push(s.slice(0,75)); s=' '+s.slice(75) }
+      out.push(s);
+      return out;
+    }
+    function escICS(s){return String(s).replace(/\\/g,'\\\\').replace(/;/g,'\\;').replace(/,/g,'\\,').replace(/\n/g,'\\n')}
   </script>
 </body>
 </html>
