@@ -37,7 +37,10 @@
 </head>
 <body>
   <h1>Weekrooster → iCalendar</h1>
-  <!-- v2.2: week sheet auto-detected across all workbook sheets (lookup sheets like
+  <!-- v2.3: weekday-label year cross-check with confirm prompt — stale Excel years
+       (dates typed in the wrong year) are detected via the Maandag…Zondag labels
+       and corrected after user confirmation; filename year used as first candidate.
+       v2.2: week sheet auto-detected across all workbook sheets (lookup sheets like
        "Keuzetabel" no longer break the load); log reports the sheet used.
        v2.1: RFC 5545 line folding, delayed blob revoke (Firefox), weekend slots scan the whole
        person block, native "Delen…" share button (Web Share API) next to the download button. -->
@@ -107,7 +110,11 @@
           showLog('Geen geldige week gevonden in dit bestand: geen sheet met 7 opeenvolgende dagen in de kop gevonden. Bestand niet geladen.',true);
           return;
         }
-        loadPersons(); showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);
+        // v2.3: cross-check the parsed dates against the weekday labels in the
+        // sheet (Maandag…Zondag above the dates). Excel "4-1" typed in 2026
+        // becomes 4-1-2026 even for next year's week — the labels never lie.
+        yearCheck(file.name);
+        loadPersons();
       }catch(err){
         showLog('Fout bij lezen van het bestand: '+err.message,true);
       }
@@ -138,6 +145,44 @@
       }
       return false;
     }
+    /* v2.3: weekday-label year check.
+       Row 6 (index 5) holds Maandag…Zondag above the date row (index 6).
+       For the parsed dates to be trusted, each date's day-of-week must match
+       its column's label. If not, search candidate years (parsed, ±1, current,
+       ±1, filename year) for one where all 7 match. Ask the user to confirm
+       when the file's year is stale. */
+    const DUTCH_DAYS={maandag:1,dinsdag:2,woensdag:3,donderdag:4,vrijdag:5,zaterdag:6,zondag:0};
+    function weekLabelCheck(){
+      // map date column -> expected weekday number, using row 5 labels
+      const DAY=86400000;
+      const labels=[];
+      const dates=[];
+      // locate the date-row: the row whose 7 consecutive dates were accepted
+      for(let r=0;r<40&&r<sheetData.length;r++){
+        for(let c=0;c<31&&c<sheetData[r].length;c++){
+          const v=sheetData[r][c];
+          if(v instanceof Date){
+            const t=new Date(v.getFullYear(),v.getMonth(),v.getDate()).getTime();
+            if(t===weekDates[0].getTime()||weekDates.some(d=>d.getTime()===t)){
+              const lab=sheetData[r-1]&&sheetData[r-1][c];
+              if(typeof lab==='string'&&DUTCH_DAYS.hasOwnProperty(lab.trim().toLowerCase())){
+                labels.push(DUTCH_DAYS[lab.trim().toLowerCase()]);
+                dates.push(new Date(v.getFullYear(),v.getMonth(),v.getDate()));
+              }
+            }
+          }
+        }
+        if(labels.length>=7)break;
+      }
+      if(labels.length<7)return null; // labels not found in expected shape: skip check
+      return {labels,dates};
+    }
+    function datesMatchLabels(dates,labels,yearShift){
+      return dates.every((d,i)=>{
+        const cand=new Date(d.getFullYear()+yearShift,d.getMonth(),d.getDate());
+        return cand.getDay()===labels[i];
+      });
+    }
     function loadPersons(){
       allNames=[];
       // v2.2: scan col 0 for names (block starts); numbers like pager IDs are
@@ -151,6 +196,54 @@
       personInput.disabled=false; personInput.value='';
       selectedPerson=null; generateBtn.disabled=true;
       dropdown.style.display='none';
+    }
+    function yearCheck(fileName){
+      const chk=weekLabelCheck();
+      if(!chk){showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);return}
+      const {labels,dates}=chk;
+      if(datesMatchLabels(dates,labels,0)){
+        showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Datums kloppen met de weekdagnamen. Personen: ${allNames.length}.`);
+        return;
+      }
+      // mismatch: find candidate years
+      const fnameYear=((/(?:^|[^0-9])(20\d{2})(?![0-9])/.exec(fileName||'')||[])[1]);
+      const y0=dates[0].getFullYear();
+      const cands=[fnameYear?+fnameYear:null,y0-1,y0+1,y0,new Date().getFullYear(),new Date().getFullYear()+1].filter(y=>y&&y>1990&&y<2200);
+      const matches=[...new Set(cands)].filter(y=>datesMatchLabels(dates,labels,y-y0));
+      const best=matches.length?matches[0]:null;
+      askYear(y0,best,matches,labels,dates,chk);
+    }
+    /* v2.3: year prompt — pre-filled with the weekday-match year, user confirms */
+    function askYear(y0,best,matches,labels,dates,chk){
+      const box=document.createElement('div');
+      box.style.cssText='border:1px solid #fde68a;background:#fffbeb;border-radius:6px;padding:0.8rem;margin:0.5rem 0;font-size:0.9rem';
+      const years=[...new Set([best,y0,...matches].filter(Boolean))].sort((a,b)=>a-b);
+      const sel=document.createElement('select');
+      years.forEach(y=>{
+        const o=document.createElement('option');o.value=y-y0;
+        o.textContent=y+(y===y0?' (zoals in bestand)':'')+(matches.includes(y)?' (weekdagnamen kloppen)':'');
+        sel.appendChild(o);
+      });
+      if(best!=null)sel.value=String(best-y0);
+      const btn=document.createElement('button');
+      btn.textContent='Jaar toepassen';
+      btn.style.cssText='display:block;width:100%;margin-top:0.5rem';
+      const info=document.createElement('span');
+      info.textContent=`⚠️ De datums in het bestand (${fmtLocalDate(weekDates[0])}, ma–zo) kloppen niet met de weekdagnamen in de sheet. Vermoedelijk jaar: ${best??y0}. Pas indien nodig aan:`;
+      box.append(info,document.createElement('br'),sel,btn);
+      log.after(box);
+      const apply=()=>{
+        const shift=parseInt(sel.value,10);
+        if(shift){
+          weekDates=weekDates.map(d=>new Date(d.getFullYear()+shift,d.getMonth(),d.getDate()));
+          showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Jaar gecorrigeerd: ${y0} → ${weekDates[0].getFullYear()} (bevestigd via weekdagnamen). Personen: ${allNames.length}.`);
+        }else{
+          showLog(`Week geladen uit sheet "${activeSheetName}": ${fmtLocalDate(weekDates[0])} t/m ${fmtLocalDate(weekDates[6])} (${weekDates[0].getFullYear()}). Personen: ${allNames.length}.`);
+        }
+        box.remove();
+        if(selectedPerson)generateBtn.click(); // rebuild preview with corrected dates
+      };
+      btn.onclick=apply;
     }
     // Returns the last row (exclusive) belonging to this person.
     // Stops when it finds another non-empty value in col 0.
